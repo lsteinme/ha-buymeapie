@@ -121,3 +121,30 @@ class BuyMeAPieCoordinator(DataUpdateCoordinator[BuyMeAPieData]):
         if changed:
             await self._async_save_ghosts()
         return data
+
+    def async_set_list_items(self, list_id: str, items: list[dict[str, Any]]) -> None:
+        """Replace one list's items locally and notify entities at once."""
+        if self.data is None or list_id not in self.data:
+            return
+        data = dict(self.data)
+        data[list_id] = {**data[list_id], "items": items}
+        self.async_set_updated_data(data)
+
+    async def async_refresh_list(self, list_id: str) -> None:
+        """Re-read a single list from the server (cheaper than all lists)."""
+        await self._async_load_ghosts()
+        try:
+            its = await self.client.async_get_items(list_id)
+        except BuyMeAPieError as err:
+            _LOGGER.debug("Refreshing list %s failed: %s", list_id, err)
+            await self.async_request_refresh()
+            return
+        ghosts = self._ghosts.get(list_id, set())
+        self.async_set_list_items(
+            list_id,
+            [
+                item
+                for item in its
+                if str(item["id"]) not in ghosts and not item.get("deleted")
+            ],
+        )

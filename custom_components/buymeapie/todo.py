@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.todo import (
@@ -113,7 +114,7 @@ class BuyMeAPieTodoListEntity(CoordinatorEntity[BuyMeAPieCoordinator], TodoListE
         uids: list[str] | None = None,
         missing_is_ok: bool = False,
     ) -> None:
-        """Run API calls, map errors, then refresh.
+        """Run API calls and map errors; re-sync the list on failure.
 
         ``uids`` names the item each coroutine acts on. If the API answers 404
         for one of them, the item is a ghost (listed, but gone server-side): it
@@ -144,33 +145,76 @@ class BuyMeAPieTodoListEntity(CoordinatorEntity[BuyMeAPieCoordinator], TodoListE
                 errors.append(result)
             if errors:
                 raise HomeAssistantError(f"Buy Me a Pie: {errors[0]}") from errors[0]
-        finally:
-            await self.coordinator.async_request_refresh()
+        except BaseException:
+            # Undo the optimistic local change by re-reading the list.
+            await self.coordinator.async_refresh_list(self._list_id)
+            raise
+
+    def _items(self) -> list[dict[str, Any]]:
+        lst = self._list
+        return list(lst["items"]) if lst else []
 
     async def async_create_todo_item(self, item: TodoItem) -> None:
-        await self._call(
-            self.coordinator.client.async_add_item(
-                self._list_id, item.summary or "", item.description or ""
-            )
+        title = item.summary or ""
+        amount = item.description or ""
+        # Show the item at once; replace it with the server's record afterwards.
+        temp_id = f"pending-{uuid.uuid4().hex}"
+        self.coordinator.async_set_list_items(
+            self._list_id,
+            [
+                *self._items(),
+                {"id": temp_id, "title": title, "amount": amount, "is_purchased": False},
+            ],
         )
+        try:
+            created = await self.coordinator.client.async_add_item(
+                self._list_id, title, amount
+            )
+        except BuyMeAPieError as err:
+            await self.coordinator.async_refresh_list(self._list_id)
+            raise HomeAssistantError(f"Buy Me a Pie: {err}") from err
+        if isinstance(created, dict) and created.get("id"):
+            items = self._items()
+            real_id = str(created["id"])
+            # A poll may already have replaced the placeholder with real data.
+            items = [raw for raw in items if str(raw["id"]) not in (temp_id, real_id)]
+            self.coordinator.async_set_list_items(self._list_id, [*items, created])
+        else:
+            await self.coordinator.async_refresh_list(self._list_id)
 
     async def async_update_todo_item(self, item: TodoItem) -> None:
         if item.uid is None:
             raise HomeAssistantError("Item has no id")
         existing = self._existing(item.uid)
         title = item.summary or (existing or {}).get("title") or ""
+        amount = item.description or ""
+        is_purchased = item.status == TodoItemStatus.COMPLETED
+        self.coordinator.async_set_list_items(
+            self._list_id,
+            [
+                {**raw, "title": title, "amount": amount, "is_purchased": is_purchased}
+                if str(raw["id"]) == item.uid
+                else raw
+                for raw in self._items()
+            ],
+        )
         await self._call(
             self.coordinator.client.async_update_item(
                 self._list_id,
                 item.uid,
                 title=title,
-                amount=item.description or "",
-                is_purchased=item.status == TodoItemStatus.COMPLETED,
+                amount=amount,
+                is_purchased=is_purchased,
             ),
             uids=[item.uid],
         )
 
     async def async_delete_todo_items(self, uids: list[str]) -> None:
+        gone = set(uids)
+        self.coordinator.async_set_list_items(
+            self._list_id,
+            [raw for raw in self._items() if str(raw["id"]) not in gone],
+        )
         await self._call(
             *(
                 self.coordinator.client.async_delete_item(self._list_id, uid)
