@@ -2,7 +2,10 @@
   "entity": {
     "todo": {
       "shopping_list": {
-        "default": "mdi:cart-outline"
+        "default": "mdi:cart",
+        "state": {
+          "0": "mdi:cart-outline"
+        }
       }
     }
   }
