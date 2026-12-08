@@ -102,7 +102,7 @@ class BuyMeAPieClient:
                 continue
             if status == 401:
                 raise BuyMeAPieAuthError("E-mail or PIN rejected")
-            if status not in (200, 201):
+            if status not in (200, 201, 204):
                 raise BuyMeAPieError(
                     f"{method.upper()} {endpoint} returned {status}: {text[:200]}",
                     status=status,
